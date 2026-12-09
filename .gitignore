@@ -8,3 +8,5 @@ attio.dev.json
 .ai
 .attio
 
+.env
+.env.local

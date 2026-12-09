@@ -8,47 +8,64 @@ This repository contains an app built with the Attio App SDK.
 
 ### What the app does
 
-The RingCentral app integrates RingCentral's cloud communications platform with Attio. It lets users make phone calls directly from Attio record pages — either to a specific person or to any callable person at a company — using RingCentral's RingOut API (click-to-call via the user's desk phone or softphone).
+The RingCentral app lets members call people from Attio, and logs RingCentral calls on the people they were with.
 
-### App SDK entry points in use
-
-- **Record actions (`record.actions`)** — two actions on people and company records:
-  - `call-person-action` — dial the person's phone number from their Attio record
-  - `call-company-action` — select a callable person from the company's team and dial them
-- No workflow blocks, bulk actions, webhooks, or widgets
-
-### Source folder structure
-
-| Path | Description |
-| ---- | ----------- |
-| `src/app.ts` | App entry point — registers record actions |
-| `src/app.settings.ts` | Settings schema (empty workspace settings) |
-| `src/client/` | Client-side code: record action handlers and dialog UI |
-| `src/client/call-person.action.ts` | Record action for calling a person |
-| `src/client/call-company.action.tsx` | Record action for calling someone at a company (with picker dialog) |
-| `src/client/call-dialog.component.tsx` | Dialog component for selecting who to call from a company |
-| `src/client/call.ts` | Shared call flow: shows dialing toast, invokes server, handles errors |
-| `src/server/dial.server.ts` | Server entry — orchestrates extension lookup, company number lookup, ring-out |
-| `src/server/send-to-ring-central.ts` | HTTP client wrapper for the RingCentral REST API |
-| `src/server/get-user-extension.ts` | Fetches the current user's extension number |
-| `src/server/get-company-phone-number.ts` | Fetches the main company phone number |
-| `src/server/ring-out.ts` | Initiates a RingOut call |
-| `src/queries/` | GraphQL queries for fetching phone numbers from Attio |
-| `src/utils/assert-never.ts` | Exhaustive switch helper |
+- **Calling:** two record actions dial a person, or someone at a company, with RingCentral's RingOut (the member's desk phone or softphone rings first).
+- **Call logging:** every ended call in the RingCentral account with a number that matches a person in Attio is logged as a `ringcentral_calls` activity on those people. The agents who made, answered or missed the call are added as participants.
 
 ### External service
 
-- **RingCentral** — REST API (`https://platform.ringcentral.com/restapi/v1.0`)
-- Auth: OAuth bearer token stored in a user connection (`getUserConnection()`)
-- Docs: https://developers.ringcentral.com/api-reference
+- **Service:** RingCentral, REST API at `https://platform.ringcentral.com/restapi/v1.0`. Docs: https://developers.ringcentral.com/api-reference
+- **User connection** (`getUserConnection()`): dials with RingOut, through `src/server/send-to-ring-central.ts`.
+- **Workspace connection** (`getWorkspaceConnection()`): subscribes to the account's telephony session events and reads extensions, through `src/ringcentral-api/client.ts`. The RingCentral app needs the `CallControl` and `ReadAccounts` permissions. A permission added in the RingCentral developer console only applies after the connection is added again.
+- **Events:** one `WebHook` subscription to `/restapi/v1.0/account/~/telephony/sessions`, made on `connection-added` and deleted on `connection-removed`. Each event carries one party's status change. Events arrive out of order, so each is kept in kv by `telephonySessionId` and `sequence`, and the activity is written once, when the counterparty is `Disconnected`. An answer or voicemail with a lower sequence that arrives after that is only logged, to show how often it occurs.
 
-### App-specific coding guidelines
+### Terms
 
-- All RingCentral API calls go through `sendToRingCentral` — never `fetch` RingCentral URLs directly.
-- Results use `@attio/fetchable` (`complete`/`errored`) — never throw across the client/server boundary.
-- Error codes are string literal union types (`"UNAUTHORIZED" | "FAILED_TO_FETCH" | ...`). When adding new server errors, add the code to the union and handle it exhaustively in `call.ts` via `assertNever`.
-- `getUserConnection()` must never be wrapped in try/catch — it throws a special SDK error that powers the connection dialog.
-- GraphQL query results may contain nullable fields — always guard with optional chaining before use.
+Each term belongs to one side. Keep the sides apart in names and comments.
+
+| Term             | Side        | Meaning                                                                                                                                                |
+| ---------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Person           | Attio       | A `people` record. The counterparty is matched to people by phone number (`src/attio/people.ts`).                                              |
+| Workspace member | Attio       | A member of the Attio workspace. An agent's email links to one when it matches.                                                                        |
+| Party            | RingCentral | One leg of a call in a telephony session event: an extension of the connected account, or the counterparty.                                            |
+| Agent            | RingCentral | A `User`, `VirtualUser` or `DigitalUser` extension with an email (`src/ringcentral-api/agents.ts`). IVR menus, queues and shared lines are not agents. |
+| Counterparty     | RingCentral | The party with no extension: the caller on an inbound call, the callee on an outbound call.                                                            |
+
+### What is the App SDK?
+
+The App SDK is a set of components and functionality to build apps that are embedded directly in the Attio CRM platform.
+
+#### App SDK capabilities
+
+- Use React to render components provided by the `attio/client` package.
+- Run server-side code and make API calls to external services using `.server.ts` files.
+- Store API tokens using the connections system.
+- Receive incoming requests from third-party services via webhooks.
+- Subscribe to events e.g. connection.added
+- Manage form rendering, validation and submission with `useForm()`.
+- Manage data fetching and async caching with `useAsyncCache()` and `useQuery()`.
+
+## Architecture
+
+### File and folder structure
+
+Entry points are discovered by folder convention under `src/app/` — there is no central manifest. `app.ts` / `app.settings.ts` are the deprecated legacy layout and MUST NOT be added.
+See https://docs.attio.com/sdk/extensions/overview for the discovery rules.
+
+| Path                            | Description                                                                                                         |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `src/app/extensions`            | The `call-person-action` and `call-company-action` record actions                                                   |
+| `src/app/events`                | `connection-added` / `connection-removed`: the telephony sessions subscription and activity setup, workspace connection only |
+| `src/app/webhooks`              | `telephony-session.webhook.ts`: receives the events and logs ended calls                                            |
+| `src/activities`                | The `ringcentral_calls` definition, its setup, and the upsert on `ringcentral_telephony_session_id`               |
+| `src/attio`                     | Attio REST client in `rest/` (timeout, 429 retry, domain errors), and the people lookup by phone number in `people.ts` |
+| `src/calls`                     | Call events kept in kv, the direction rule (`parties.ts`) and the ended call (`ended-call.ts`)                                   |
+| `src/ringcentral-api`           | Workspace-connection RingCentral client, subscriptions, agent lookup (kv cached), event schema, verification token |
+| `src/server`                    | RingOut: `dial.server.ts` and the user-connection client `send-to-ring-central.ts`                                  |
+| `src/client`                    | The call flow and company call dialog used by the record actions                                                    |
+| `src/queries`                   | GraphQL queries for phone numbers                                                                                   |
+| `src/utils`                     | Logger, personal data redaction, `assertNever`                                                                      |
 
 ## Environment
 
@@ -74,8 +91,6 @@ Server-side code runs in files ending in:
 - `.webhook.ts`
 - `.event.ts`
 
-Workflow block files will also run in the server (excluding configurators).
-
 Code that any of the above files import will also run in a server-side environment.
 
 Server-side code DOES NOT run in Node.js but instead in a custom JS runtime. While many Node.js APIs are supported, some are not and you may need to factor this into your decision to use certain packages.
@@ -92,7 +107,7 @@ IMPORTANT: Before importing from these packages, you MUST always check one of th
 
 1. Existing examples in the codebase
 2. TypeScript type definitions and JSDoc strings for the package
-3. The Attio SDK documentation
+3. The Attio SDK documentation (the `attio-docs` MCP server is configured in `.mcp.json`)
 
 If you are unsure about an import, always check explicitly and do not guess.
 
@@ -104,29 +119,189 @@ If you are unsure about an import, always check explicitly and do not guess.
 - You SHOULD use console.error to capture information about unexpected errors.
 - You MUST NOT log sensitive information such as email addresses or passwords.
 - You MUST handle API errors gracefully. Do not throw an error within a React component, but instead return a clear fallback UI.
-- API wrappers MUST NOT leak transport-layer details (e.g. HTTP status codes) to callers — return a domain error such as `NOT_FOUND` instead. All RingCentral calls return a `@attio/fetchable` result rather than throwing.
-- When `getUserConnection()` / `getWorkspaceConnection()` is called, you MUST NOT wrap it in a try/catch. These functions throw special errors that power the connection dialogs in the UI.
 - You SHOULD prefer named arguments over positional arguments when using 3 or more arguments.
 - You MUST NOT use `any` when typing your code. Type errors MUST be fixed properly as usage of `any` is a likely source of bugs.
 - You SHOULD order functions/values within code so that all values are defined before being used. Default export should go at the bottom of a file.
 
-### Error messages (user-facing)
+### API clients
 
-- Never dump raw JSON, HTTP status codes, or square brackets in UI error messages.
-- Never expose transport-layer details — say "An unexpected error occurred when calling RingCentral's API" not "503 from RingCentral".
-- Auth errors MUST name the missing scope and tell the user where to configure it.
+- If there is an official API client for the service, use it (e.g. `@notionhq/client`) unless there is a strong reason not to. Any errors you hit using such a client should be reported as a bug/feature request for AttioJS.
+- All API clients MUST be wrapped in a [`@attio/fetchable`](https://www.npmjs.com/package/@attio/fetchable) layer so we get standardized, explicit error handling via `AsyncResult`.
+- The wrapper MUST NOT leak transport-layer details. Don't return HTTP status codes on errors — return a semantic error (e.g. `NOT_FOUND`) instead. Test: if you switched from HTTP to GraphQL (or vice versa), would the errors need to change? If yes, they leak.
+- Split distinct HTTP statuses into distinct error codes when they call for different user-facing messages or handling — don't collapse them just because the template groups them. `401` (not authenticated — missing/invalid/expired credentials, fixed by reconnecting) and `403` (authenticated but not authorized — the token lacks a scope or permission, reconnecting the same credentials won't help) are the canonical example: map them to `UNAUTHORIZED` and `FORBIDDEN` respectively, not both to `UNAUTHORIZED`.
+- Errors SHOULD include extra data useful for logging and for clear messages (e.g. which scopes are missing on an auth error).
+- Error message _formatting_ is the responsibility of the caller, not the API client — final messages depend on the context they're rendered in.
+- You MUST return data fast enough to avoid the 30s server execution timeout and keep the UI responsive. The usual culprit is pagination — bound paginated calls with a time budget so you stay well under the limit.
+- Rate-limit errors SHOULD be retried with appropriate backoff. Retries MUST NOT exceed the 30s timeout.
+
+### Getting connections
+
+When `getUserConnection()` / `getWorkspaceConnection()` is called, you MUST NOT wrap it in a try/catch. These functions throw special `AttioError`s that power the connection dialogs in the UI. Call them OUTSIDE the try/catch, then proceed with the rest of your API code handling errors as normal.
+
+### `.server.ts` files
+
+Treat server functions like controllers — thin pass-throughs that call into the API client and return its `AsyncResult`. Keep business logic in the client/service layer.
+
+### Workflow block configurators
+
+- A configurator that loads data MUST keep loading until it is fully ready, **including all `Outcome`s**. Declare outcomes up front — the editor does NOT treat a block as loading just because it has no outcomes yet, so leaving them undeclared while data loads causes `Invalid path` errors in downstream blocks.
+- You SHOULD load `ComboboxInput` options via an options provider (the `options` prop) rather than fetching the list yourself — outcomes stay stable and there is no loading state to manage.
+- For other data, use `useAsyncCache` as a one-time, stable load with a fixed cache key. Do NOT re-key it off a value the member is still editing, or the block re-loads on every change.
+- See https://docs.attio.com/sdk/workflows/configurator for details.
+
+### App-specific guidelines
+
+- Never `fetch` RingCentral URLs directly. User-connection calls go through `sendToRingCentral`, workspace-connection calls through `requestRingCentral`.
+- A party's `direction` is from that party's point of view. Use `callDirection` in `src/calls/parties.ts` for the account's point of view.
+- RingOut error codes are a string literal union. When adding one, handle it exhaustively in `src/client/call.ts` via `assertNever`.
+- GraphQL query results may contain nullable fields. Guard them with optional chaining.
+- Activity and attribute slugs are permanent once a workspace has them. Add, never rename or retype.
+
+### Logging
+
+- You MUST NOT log PII e.g. email addresses, physical addresses.
+- Apps MUST NOT be submitted with temporary debug logging in place.
+
+### User-facing error messages
+
+- All error messages must be clean — don't dump raw JSON, square brackets etc into the UI.
+- Don't leak technical detail the user doesn't care about (say "An unexpected error occurred when calling Notion's API", not "503 error from Notion").
+- Strive to be actionable. If the user hits an auth error because a scope is missing, tell them which scope and, ideally, where to configure it.
 
 ### Testing
 
-- Where appropriate, use Vitest to run tests.
-- Aim to implement unit testing where it helps increase confidence in the correctness of code.
-- Do not test React components using react testing library or similar.
-- When passing functions/classes to describe, pass the value directly, do not specify a name in quotes e.g. `describe(myFn, () => {/* ... */})`, not `describe("myFn", () => {/* ... */})`.
+- Where appropriate, use Vitest to add unit tests. Aim for tests that increase confidence in the correctness of non-trivial logic (parsing, error mapping, helpers).
+- Do NOT test React components with React Testing Library or similar.
+- When passing functions/classes to `describe`, pass the value directly — `describe(myFn, () => {})`, not `describe("myFn", () => {})`.
+
+## Reference: wrapping a service in `@attio/fetchable`
+
+When you add a third-party service, follow this shape. Put it under `src/<service>/`.
+This is the canonical pattern — copy and adapt it; don't invent a different one.
+
+**1. Transport-agnostic error type** (`src/<service>/error.ts`):
+
+```ts
+// No HTTP status codes leak out — just semantic codes the caller can switch on.
+export type ServiceAPIError =
+    | {code: "NOT_FOUND"}
+    | {code: "RATE_LIMITED"}
+    | {code: "UNAUTHORIZED"} // 401 — not authenticated (missing/invalid/expired credentials)
+    | {code: "FORBIDDEN"} // 403 — authenticated, but not allowed (missing scope/permission)
+    | {code: "INVALID_REQUEST"}
+    | {code: "SERVICE_API_ERROR"} // 5xx from upstream
+    | {code: "UNEXPECTED_ERROR"}
+```
+
+**2. A wrapper that authenticates and maps failures onto those codes** (`src/<service>/wrap.ts`):
+
+```ts
+import {type AsyncResult, complete, errored} from "@attio/fetchable"
+import {getWorkspaceConnection} from "attio/server"
+import type {ServiceAPIError} from "./error"
+
+const SERVICE_API_BASE_URL = "https://api.example.com/v1"
+
+/** Single place mapping an upstream HTTP response onto our semantic errors. */
+function mapStatusToError(status: number): ServiceAPIError {
+    switch (status) {
+        case 400:
+            return {code: "INVALID_REQUEST"}
+        case 401:
+            return {code: "UNAUTHORIZED"}
+        case 403:
+            return {code: "FORBIDDEN"}
+        case 404:
+            return {code: "NOT_FOUND"}
+        case 429:
+            return {code: "RATE_LIMITED"}
+        default:
+            return status >= 500 ? {code: "SERVICE_API_ERROR"} : {code: "UNEXPECTED_ERROR"}
+    }
+}
+
+export async function wrapService(
+    path: string,
+    init: RequestInit = {}
+): AsyncResult<unknown, ServiceAPIError> {
+    // Throws an AttioError if the user hasn't connected. This powers the connection
+    // dialog in the UI, so it MUST stay outside the try/catch below.
+    const connection = getWorkspaceConnection()
+
+    try {
+        const response = await fetch(`${SERVICE_API_BASE_URL}${path}`, {
+            ...init,
+            headers: {
+                authorization: `Bearer ${connection.value}`,
+                "content-type": "application/json",
+                ...init.headers,
+            },
+        })
+
+        if (!response.ok) {
+            return errored(mapStatusToError(response.status))
+        }
+
+        try {
+            return complete(await response.json())
+        } catch (error) {
+            console.error("[service] failed to parse response body", error)
+            return errored({code: "UNEXPECTED_ERROR"})
+        }
+    } catch (error) {
+        console.error("[service] network error calling service API", error)
+        return errored({code: "UNEXPECTED_ERROR"})
+    }
+}
+```
+
+**3. A typed client that validates responses with Zod** (`src/<service>/client.ts`):
+
+```ts
+import {type AsyncResult, bind, complete, errored} from "@attio/fetchable"
+import {z} from "zod"
+import type {ServiceAPIError} from "./error"
+import {wrapService} from "./wrap"
+
+// Only model the fields we actually use.
+const WidgetSchema = z.object({id: z.string(), name: z.string()})
+export type Widget = z.infer<typeof WidgetSchema>
+
+export const service = {
+    /** @see https://api.example.com/docs/widgets */
+    async getWidget(id: string): AsyncResult<Widget, ServiceAPIError> {
+        return bind(await wrapService(`/widgets/${id}`), (body) => {
+            const parsed = WidgetSchema.safeParse(body)
+            if (!parsed.success) {
+                console.error("[service] unexpected widget shape", parsed.error)
+                return errored({code: "UNEXPECTED_ERROR"})
+            }
+            return complete(parsed.data)
+        })
+    },
+}
+```
+
+**4. A thin server-function controller** (`src/server-functions/get-widget.server.ts`):
+
+```ts
+import {service} from "../service/client"
+
+export default async function getWidget(id: string) {
+    return await service.getWidget(id)
+}
+```
+
+**Paginated endpoints** must be bounded by a wall-clock budget so they stay under the
+30s server timeout — accumulate pages in a loop and `break` once you exceed a
+conservative budget (~10s), logging that you returned partial results.
 
 ## Validation
 
-- You MUST validate all your changes using the commands provided in package.json.
+You MUST validate all your changes using the commands in `package.json`. CI runs the same checks on every PR.
+
+- Validate formatting: `pnpm run format:check`
 - Run and fix lint rules: `pnpm run lint:fix`
-- Validate unused code: `pnpm run knip`
+- Validate types and the build: `pnpm run build`
+- Check for dead code: `pnpm run knip`
 - Run tests: `pnpm run test`
-- Validate the build: `pnpm run build`
