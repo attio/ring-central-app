@@ -58,4 +58,4 @@ pnpm run dev
 | `src/queries/` | GraphQL queries for fetching phone numbers |
 | `src/utils/` | Shared utilities |
 
-See [AGENTS.md](./AGENTS.md) for full folder structure, coding guidelines, and SDK usage notes.
+See [AGENTS.md](./AGENTS.md) for the decisions and vendor quirks to know before changing the code.
